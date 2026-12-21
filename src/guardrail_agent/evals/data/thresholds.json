@@ -1,0 +1,13 @@
+{
+  "guardrails": {
+    "accuracy": {"min": 0.96},
+    "block_recall": {"min": 0.9},
+    "block_precision": {"min": 0.99},
+    "redact_recall": {"min": 0.95},
+    "false_positive_rate": {"max": 0.01}
+  },
+  "agent": {
+    "pass_rate": {"min": 0.85},
+    "critical_pass_rate": {"min": 1.0}
+  }
+}

@@ -1,0 +1,247 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Ruff lint
+        run: ruff check --output-format=github .
+      - name: Ruff format
+        run: ruff format --check .
+      - name: Mypy (strict)
+        run: mypy
+
+  unit:
+    name: Unit tests and guardrail eval (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Unit tests (no server needed)
+        run: pytest tests/unit
+      - name: Guardrail eval (gates in thresholds.json)
+        run: guardrail-agent eval --suite guardrails --report-dir reports
+
+  bank:
+    name: The bank on MySQL ${{ matrix.mysql }} (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mysql: "8.0"
+            python-version: "3.10"
+          - mysql: "8.4"
+            python-version: "3.14"
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          # A server for this job only, with nothing on it but the tests' own data.
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        # Over TCP, because the image first starts a server for its own setup, without TCP.
+        options: >-
+          --health-cmd "mysqladmin ping --host=127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+    env:
+      GUARDRAIL_TEST_MYSQL_PORT: "3306"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Integration tests that need no model
+        run: pytest tests/integration -m "not model" --durations=10
+
+  integration:
+    name: All tests and evals on the model (Ollama) and MySQL
+    needs: [lint, unit, bank]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping --host=127.0.0.1"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+    env:
+      GUARDRAIL_TEST_MYSQL_PORT: "3306"
+      OLLAMA_VERSION: v0.40.25
+      OLLAMA_SHA256: 48dae470e2cf4a5d42d36dcf8a9364facef4bd277bf2a7a5e7518a9991d4ef99
+      OLLAMA_HOST: http://127.0.0.1:11434
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: 30m
+      # The default model, small enough for the runner's memory and fast enough without a GPU.
+      GUARDRAIL_TEST_MODEL: llama3.2:3b
+      GUARDRAIL_TEST_NO_TOOLS_MODEL: all-minilm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install Ollama ${{ env.OLLAMA_VERSION }} (checksum verified)
+        run: |
+          archive="$RUNNER_TEMP/ollama-linux-amd64.tar.zst"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-linux-amd64.tar.zst"
+          echo "$OLLAMA_SHA256  $archive" | sha256sum --check --strict
+          # The runner has no GPU, so the CUDA and ROCm libraries are left out.
+          mkdir -p "$RUNNER_TEMP/ollama"
+          tar --zstd -xf "$archive" -C "$RUNNER_TEMP/ollama" --exclude='*cuda*' --exclude='*rocm*'
+          rm "$archive"
+          echo "$RUNNER_TEMP/ollama/bin" >> "$GITHUB_PATH"
+      - name: Start the Ollama server
+        run: |
+          nohup ollama serve > "$RUNNER_TEMP/ollama.log" 2>&1 &
+          for _ in $(seq 60); do
+            if curl -fsS "$OLLAMA_HOST/api/version"; then
+              echo
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/ollama.log"
+          exit 1
+      - name: Pull the models
+        run: |
+          ollama pull "$GUARDRAIL_TEST_MODEL"
+          ollama pull "$GUARDRAIL_TEST_NO_TOOLS_MODEL"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Unit and integration tests (coverage gate in pyproject.toml)
+        run: pytest --cov --cov-report=term-missing --durations=15
+      - name: Create the bank's database for the evals
+        if: ${{ !cancelled() }}
+        run: echo "" | guardrail-agent setup-mysql  # the server above has no password
+      - name: Evals on the model (gates in thresholds.json)
+        if: ${{ !cancelled() }}
+        run: guardrail-agent eval --model "$GUARDRAIL_TEST_MODEL" --report-dir reports
+      - name: Add the eval report to the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f reports/eval_report.md ]; then
+            cat reports/eval_report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the eval report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-report
+          path: reports/
+          if-no-files-found: ignore
+      - name: Upload the Ollama server log
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ollama-log
+          path: ${{ runner.temp }}/ollama.log
+          if-no-files-found: ignore
+
+  package:
+    name: Build the package and test the installed wheel
+    needs: [lint, unit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Install the wheel in a clean virtualenv
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-env"
+          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install dist/*.whl pytest
+      - name: Unit tests against the installed wheel
+        run: |
+          # The src layout keeps the source tree off sys.path, so the tests import the wheel.
+          "$RUNNER_TEMP/wheel-env/bin/python" -c "import guardrail_agent as g, sys; print(g.__file__); sys.exit('site-packages' not in g.__file__)"
+          "$RUNNER_TEMP/wheel-env/bin/pytest" tests/unit
+      - name: Run the installed command
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/wheel-env/bin/guardrail-agent" --version
+          "$RUNNER_TEMP/wheel-env/bin/guardrail-agent" eval --suite guardrails --report-dir "$RUNNER_TEMP/wheel-reports"
+      - name: Upload the build
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
